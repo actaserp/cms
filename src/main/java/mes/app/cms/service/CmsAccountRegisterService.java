@@ -1103,14 +1103,20 @@ public class CmsAccountRegisterService {
                             str(job.get("cancel_member_no")),
                             tracking);
 
-                    if (!isRealtimeOk(res)) {
+                    if (isRealtimeOk(res)) {
+                        markRealtimeSuccess(cancelId, tracking, userId);
+                        okIds.add(cancelId);
+                    } else if (CANCEL_NOT_REGISTERED_CODE.equals(res.path("response_code").asText(""))) {
+                        // 0017(출금이체 미신청계좌) — 은행 원장에 구계좌 등록이 없다 = 이미 해지된 상태.
+                        // 해지의 목적은 달성됐으므로 해지 완료(CANCELLED)로 남기고 신계좌 등록을 계속 진행한다.
+                        markRealtimeCancelNotRegistered(cancelId, tracking, res, userId);
+                        messages.add(memberNm + " — 구계좌 미등록(0017) 확인, 해지 완료로 처리하고 신계좌 등록을 진행했습니다.");
+                    } else {
                         markRealtimeFail(cancelId, tracking, res, userId);
                         failed++;
                         messages.add(memberNm + " — 구계좌 해지 실패: " + res.path("response_message").asText(""));
                         continue;   // 해지가 안 되면 등록으로 넘어가지 않는다
                     }
-                    markRealtimeSuccess(cancelId, tracking, userId);
-                    okIds.add(cancelId);
                 }
 
                 // ── 단독 해지 ────────────────────────────────────────────
@@ -1234,6 +1240,41 @@ public class CmsAccountRegisterService {
                 WHERE r.id = :id AND r.member_id = m.id AND r.apply_type = '1'
                 """,
                 new MapSqlParameterSource("id", id));
+    }
+
+    /** 해지 응답 불능코드 중 '은행에 등록 없음(=이미 해지됨)'을 뜻하는 코드 */
+    private static final String CANCEL_NOT_REGISTERED_CODE = "0017";
+
+    /**
+     * 계좌변경 구계좌 해지가 0017(출금이체 미신청계좌)로 돌아온 경우.
+     * 은행 원장에 해지할 등록이 없으므로 해지 완료(CANCELLED)로 본다.
+     * 불능코드·메시지는 이력으로 남긴다(eb14_result='N', eb14_fail_code='0017').
+     */
+    private void markRealtimeCancelNotRegistered(long id, long trackingNo, JsonNode data, String userId) {
+        String msg  = data != null ? data.path("response_message").asText("") : "";
+        String memo = "불능 " + CANCEL_NOT_REGISTERED_CODE + " " + msg + " — 구계좌 미등록, 해지 완료 간주";
+        sqlRunner.execute(/* skip_tenant_check */
+                """
+                UPDATE cms_account_register
+                SET send_method      = 'API',
+                    tracking_no      = :trackingNo,
+                    eb13_status      = 'SENT',
+                    eb13_sent_at     = NOW(),
+                    eb14_result      = 'N',
+                    eb14_fail_code   = :code,
+                    eb14_received_at = NOW(),
+                    status           = 'CANCELLED',
+                    memo = LEFT(CONCAT_WS(' / ', NULLIF(memo,''), :memo), 500),
+                    _modifier_id     = :userId,
+                    _modified        = NOW()
+                WHERE id = :id
+                """,
+                new MapSqlParameterSource("id", id)
+                        .addValue("trackingNo", String.valueOf(trackingNo))
+                        .addValue("code", CANCEL_NOT_REGISTERED_CODE)
+                        .addValue("memo", memo)
+                        .addValue("userId", userId));
+        log.info("[CmsRealtime] 구계좌 해지 0017 → 해지 완료 간주 id={} tracking={}", id, trackingNo);
     }
 
     private void markRealtimeFail(long id, Long trackingNo, JsonNode data, String userId) {

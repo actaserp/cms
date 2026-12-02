@@ -432,6 +432,39 @@ public class CmsMemberService {
         return r != null && ((Number) r.get("cnt")).longValue() > 0;
     }
 
+    /** ERP 비교에서 보호하는 계좌 필드 — 계좌변경 신청으로 바뀐 납부자는 ERP 값으로 되돌리지 않는다. */
+    private static final java.util.Set<String> CHANGE_PROTECTED_FIELDS =
+            java.util.Set.of("bank_code", "bank_account", "id_number");
+
+    /**
+     * 출금이체 인증 관리의 계좌변경 신청으로 현재 계좌가 바뀐 납부자 id.
+     *  - 현재 cms_member 계좌 = 계좌변경 신규행(apply_type='1', change_flag='Y') 계좌이고,
+     *    그 신청이 취소(CANCELLED)되지 않았으면 CMS 값이 최신이다.
+     *  - 이런 납부자는 ERP 가 아직 구계좌를 들고 있어도 ERP 값으로 바꾸라고 추천하면 안 된다.
+     *    (정우 태경쉐르빌 2026-12-02: 계좌변경 후 ERP 비교가 구계좌로 되돌리라고 표시)
+     * @param onlyMemberId null 이면 사업장 전체
+     */
+    private java.util.Set<Long> membersWithRequestedAccount(String spjangcd, Long onlyMemberId) {
+        List<Map<String, Object>> rows = sqlRunner.getRows(
+                """
+                SELECT DISTINCT m.id
+                FROM cms_member m
+                JOIN cms_account_register r
+                  ON r.member_id = m.id AND r.spjangcd = m.spjangcd
+                WHERE m.spjangcd = :spjangcd
+                  AND (CAST(:mid AS BIGINT) IS NULL OR m.id = CAST(:mid AS BIGINT))
+                  AND r.apply_type = '1' AND r.change_flag = 'Y'
+                  AND COALESCE(r.status, '') <> 'CANCELLED'
+                  AND regexp_replace(COALESCE(r.bank_account, ''), '[^0-9]', '', 'g') <> ''
+                  AND regexp_replace(COALESCE(r.bank_account, ''), '[^0-9]', '', 'g')
+                    = regexp_replace(COALESCE(m.bank_account, ''), '[^0-9]', '', 'g')
+                """,
+                new MapSqlParameterSource("spjangcd", spjangcd).addValue("mid", onlyMemberId));
+        java.util.Set<Long> out = new java.util.HashSet<>();
+        for (Map<String, Object> r : rows) out.add(((Number) r.get("id")).longValue());
+        return out;
+    }
+
     // ══════════════════════════════════════════════════════════════════
     //  납부자 단건 ERP 비교 / 반영
     //   - 전체 동기화(previewSync)와 같은 ERP 조회(fetchErpSyncRows)·매칭(matchMember)을 쓴다.
@@ -671,6 +704,20 @@ public class CmsMemberService {
         };
         add.accept(ERP_INFO_FIELDS, "info");
         add.accept(ERP_ACCOUNT_FIELDS, "account");
+
+        // 계좌변경 신청으로 바뀐 계좌면 CMS 가 최신 — 계좌 필드는 '차이'로 보지 않는다.
+        boolean changedByRequest = membersWithRequestedAccount(spjangcd, memberId).contains(memberId);
+        out.put("account_changed_by_request", changedByRequest);
+        if (changedByRequest) {
+            for (Map<String, Object> row : fields) {
+                if (!CHANGE_PROTECTED_FIELDS.contains(str(row.get("field")))) continue;
+                if (Boolean.TRUE.equals(row.get("diff"))) {
+                    row.put("diff", false);
+                    row.put("erp_outdated", true);
+                    row.put("note", "ERP는 계좌변경 전 값 — CMS 값을 기준으로 씁니다.");
+                }
+            }
+        }
         out.put("fields", fields);
 
         // 계좌 판단 근거 — 최근 출금 성공 계좌
@@ -1838,6 +1885,9 @@ public class CmsMemberService {
                 erpByMemberId.put(mid, erpRow);
             }
 
+            // 계좌변경 신청으로 계좌가 바뀐 납부자 — 계좌 필드는 ERP 로 되돌리라고 추천하지 않는다.
+            java.util.Set<Long> requestedAccMembers = membersWithRequestedAccount(spjangcd, null);
+
             // [2] 기존 cms_member 분류 — 최근 청구 결과가 진실의 기준
             for (Map<String, Object> existing : members) {
                 String cltcd = str(existing.get("actcd"));
@@ -1929,11 +1979,16 @@ public class CmsMemberService {
 
                 List<Map<String, Object>> keyChanges  = new java.util.ArrayList<>();
                 List<Map<String, Object>> infoChanges = new java.util.ArrayList<>();
-                syncCheckField(keyChanges, "bank_code",    str(existing.get("bank_code")),    str(erpRow.get("bank_code")));
-                // 계좌: 추천계좌(실패배제+원장우선)로 비교. 은행코드는 통합/자체 달라 비교 제외.
-                syncCheckField(keyChanges, "bank_account", curAcc,                            recommendedAcc);
+                boolean accByRequest = memberId != null && requestedAccMembers.contains(memberId);
+                if (!accByRequest) {
+                    syncCheckField(keyChanges, "bank_code",    str(existing.get("bank_code")),    str(erpRow.get("bank_code")));
+                    // 계좌: 추천계좌(실패배제+원장우선)로 비교. 은행코드는 통합/자체 달라 비교 제외.
+                    syncCheckField(keyChanges, "bank_account", curAcc,                            recommendedAcc);
+                }
                 syncCheckField(keyChanges, "member_no",    curMemberNo,                       newMemberNo);
-                syncCheckField(keyChanges, "id_number",    str(existing.get("id_number")),    str(erpRow.get("id_number")));
+                if (!accByRequest) {
+                    syncCheckField(keyChanges, "id_number",    str(existing.get("id_number")),    str(erpRow.get("id_number")));
+                }
                 syncCheckField(infoChanges, "member_name",   str(existing.get("member_name")), str(erpRow.get("member_name")));
                 syncCheckField(infoChanges, "deduct_amount", curAmt,                           newAmt);
                 syncCheckField(infoChanges, "deduct_day",    str(existing.get("deduct_day")),  str(erpRow.get("deduct_day")));
@@ -2121,6 +2176,7 @@ public class CmsMemberService {
         catch (ClassNotFoundException e) { throw new IllegalStateException("MSSQL 드라이버 없음"); }
 
         int inserted = 0, updated = 0, skipped = 0, failed = 0, reRegisteredCnt = 0;
+        java.util.Set<Long> requestedAccMembers = membersWithRequestedAccount(spjangcd, null);
 
         try (java.sql.Connection conn = java.sql.DriverManager.getConnection(
                 url, str(erp.get("username")), str(erp.get("password")))) {
@@ -2136,7 +2192,7 @@ public class CmsMemberService {
                             //  (2026-08-24 6W 60건 중복 생성 사고)
                             //  → cltcd 로 찾되, 같은 cltcd 에 현장 회원이 섞여 있으면
                             //    거래처 회원(actcd 없음)을 우선해 1건만 잡는다.
-                            "SELECT id, member_no, _modified FROM cms_member "
+                            "SELECT id, member_no, bank_code, bank_account, id_number, _modified FROM cms_member "
                                     + "WHERE spjangcd = :spjangcd AND status NOT IN ('INACTIVE','DELETED') AND "
                                     + "( (:mActcd IS NOT NULL AND actcd = :mActcd) OR (:mActcd IS NULL AND cltcd = :mCltcd) ) ORDER BY CASE WHEN actcd IS NULL THEN 0 ELSE 1 END, id LIMIT 1",
                             new MapSqlParameterSource("spjangcd", spjangcd)
@@ -2177,6 +2233,13 @@ public class CmsMemberService {
                     p.addValue("cycleMonths",  erpRow.get("cycle_months"));
                     p.addValue("deductMonthType", erpRow.get("deduct_month_type"));
                     p.addValue("userId",       userId);
+
+                    // ★ 계좌변경 신청으로 바뀐 납부자는 계좌·은행·식별번호를 ERP 값으로 덮지 않는다(CMS 가 최신).
+                    if (existing != null && requestedAccMembers.contains(((Number) existing.get("id")).longValue())) {
+                        p.addValue("bankCode",    existing.get("bank_code"));
+                        p.addValue("bankAccount", existing.get("bank_account"));
+                        p.addValue("idNumber",    existing.get("id_number"));
+                    }
 
                     // ★ 해지 완료 회원이 있으면 새로 만들지 않고 그 회원으로 재등록한다.
                     //   (cltcd/이력 유지 → ERP 미수 매칭 유지. 새 납부자번호·인증 다시 받음)
@@ -2461,6 +2524,12 @@ public class CmsMemberService {
                 //  화면에 보여준 값(추천)과 실제 반영값이 일치해야 하므로 여기서도 동일 계산.
                 Long emId = ((Number) existing.get("id")).longValue();
                 String recAcc = resolveRecommendedAccount(spjangcd, emId, erpRow);
+
+                // ★ 계좌변경 신청으로 바뀐 납부자는 계좌·은행·식별번호를 ERP 값으로 되돌리지 않는다.
+                if (!membersWithRequestedAccount(spjangcd, emId).isEmpty()) {
+                    erpFields = erpFields.stream().filter(x -> !CHANGE_PROTECTED_FIELDS.contains(x))
+                            .collect(java.util.stream.Collectors.toList());
+                }
 
                 for (String f : erpFields) {
                     String col = SYNC_FIELD_COL.get(f);

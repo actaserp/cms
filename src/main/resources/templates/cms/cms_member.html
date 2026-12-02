@@ -2024,6 +2024,7 @@
                         ? '<input type="checkbox" class="erp-cmp-chk" value="' + f.field + '" checked>' : '';
                     var bg = f.diff ? 'background:#fff4e6;' : '';
                     var note = isAcc && f.diff ? '<div style="font-size:11px;color:#a04000;">계좌변경으로 신청</div>'
+                        : f.erp_outdated ? '<div style="font-size:11px;color:#1d4ed8;">' + esc(f.note || '') + '</div>'
                         : f.no_apply ? '<div style="font-size:11px;color:#a04000;">' + esc(f.note || '') + '</div>'
                             : (f.note ? '<div style="font-size:11px;color:#888;">' + esc(f.note) + '</div>' : '');
                     return '<tr style="' + bg + '">'
@@ -2041,6 +2042,9 @@
                     + '</div>';
                 var warn = locked
                     ? '<div style="padding:8px;background:#ffe0cc;color:#a04000;border-radius:4px;margin-bottom:8px;">계좌변경 신청이 진행 중이라 반영할 수 없습니다. EB14 결과 수신 후 다시 확인하세요.</div>' : '';
+                if (d.account_changed_by_request) {
+                    warn += '<div style="padding:8px;background:#e8f0fe;color:#1d4ed8;border-radius:4px;margin-bottom:8px;">출금이체 인증 관리에서 계좌변경한 납부자입니다. 은행·계좌·식별번호는 CMS 값을 기준으로 하며, ERP에 남아 있는 변경 전 값은 차이로 보지 않습니다.</div>';
+                }
                 var canChg = accDiff && !locked && $('#btnChangeAccount').is(':visible');
                 var html = '<div id="erpCmpModal" style="position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:2000;display:flex;align-items:center;justify-content:center;">'
                     + '<div style="background:#fff;border-radius:6px;width:640px;max-height:85vh;display:flex;flex-direction:column;overflow:hidden;">'

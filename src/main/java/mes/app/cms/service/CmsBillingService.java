@@ -1765,6 +1765,46 @@ public class CmsBillingService {
     // ══════════════════════════════════════════════════════════════════
     private static final double SPIKE_RATIO = 3.0;
 
+    /**
+     * 계좌변경 신청으로 바뀌기 전 '구계좌' — member_id → 구계좌(숫자만) 집합.
+     *  현재 납부자 계좌가 계좌변경 신규행 계좌와 같고(취소 안 된 신청), 그 짝 해지행(pair_id)의 계좌를 모은다.
+     *  ERP 가 이 구계좌를 들고 있는 건 'ERP 반영이 늦은 것'이지 오매칭이 아니므로 계좌 경고에서 뺀다.
+     *  ERP 는 고객사 원장이라 우리가 고치지 않는다. (정우 태경쉐르빌 2026-12-02)
+     */
+    private Map<Long, Set<String>> changedOldAccounts(String spjangcd) {
+        Map<Long, Set<String>> out = new HashMap<>();
+        for (Map<String, Object> r : sqlRunner.getRows(
+                """
+                SELECT m.id AS member_id,
+                       regexp_replace(COALESCE(c.bank_account, ''), '[^0-9]', '', 'g') AS old_acc
+                FROM cms_member m
+                JOIN cms_account_register n
+                  ON n.member_id = m.id AND n.spjangcd = m.spjangcd
+                 AND n.apply_type = '1' AND n.change_flag = 'Y'
+                 AND COALESCE(n.status, '') <> 'CANCELLED'
+                 AND n.pair_id IS NOT NULL
+                 AND regexp_replace(COALESCE(n.bank_account, ''), '[^0-9]', '', 'g') <> ''
+                 AND regexp_replace(COALESCE(n.bank_account, ''), '[^0-9]', '', 'g')
+                   = regexp_replace(COALESCE(m.bank_account, ''), '[^0-9]', '', 'g')
+                JOIN cms_account_register c
+                  ON c.spjangcd = n.spjangcd AND c.pair_id = n.pair_id AND c.apply_type = '3'
+                WHERE m.spjangcd = :spjangcd
+                """,
+                new MapSqlParameterSource("spjangcd", spjangcd))) {
+            String acc = str(r.get("old_acc"));
+            if (acc.isEmpty() || r.get("member_id") == null) continue;
+            out.computeIfAbsent(((Number) r.get("member_id")).longValue(), k -> new HashSet<>()).add(acc);
+        }
+        return out;
+    }
+
+    /** ERP 계좌가 계좌변경 전 구계좌인지 (ERP 미반영 — 경고 대상 아님) */
+    private static boolean isOldAccountOf(Map<Long, Set<String>> oldAccs, Object memberId, String erpAcc) {
+        if (memberId == null || erpAcc == null || erpAcc.isEmpty()) return false;
+        Set<String> s = oldAccs.get(((Number) memberId).longValue());
+        return s != null && s.contains(erpAcc);
+    }
+
     public List<Map<String, Object>> getSendWarnings(String spjangcd, String deductDate, String deductType) {
         String type = "EC".equalsIgnoreCase(deductType) ? "EC" : "EB";
         List<Map<String, Object>> bills = sqlRunner.getRows(/* skip_tenant_check */
@@ -1790,6 +1830,7 @@ public class CmsBillingService {
         if (bills.isEmpty()) return new ArrayList<>();
 
         Map<String, Map<String, String>> erpAcc = erpExpectedAccounts(spjangcd, bills);
+        Map<Long, Set<String>> oldAccs = changedOldAccounts(spjangcd);
 
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> b : bills) {
@@ -1831,7 +1872,8 @@ public class CmsBillingService {
                 String memClt = str(b.get("member_cltcd"));
                 if (byClt.containsKey(memClt)) {
                     String e = byClt.get(memClt);
-                    if (StringUtils.hasText(e) && !e.equals(billAcc)) {
+                    if (StringUtils.hasText(e) && !e.equals(billAcc)
+                            && !isOldAccountOf(oldAccs, b.get("member_id"), e)) {   // ERP 가 계좌변경 전 구계좌면 경고 안 함
                         codes.add("ERP_ACCOUNT");
                         texts.add("ERP 출금계좌 " + e + " 와 다름 (오매칭 의심)");
                     }
@@ -2193,6 +2235,7 @@ public class CmsBillingService {
             //   현장 회원은 소속 거래처의 cltcd 도 갖고 있으니 byCltcd 에는 넣지 않는다.
             Map<String, Map<String, Object>> memberByActcd = new HashMap<>();
             Map<String, Map<String, Object>> memberByCltcd = new HashMap<>();
+            Map<Long, Set<String>> oldAccs = changedOldAccounts(spjangcd);
             for (Map<String, Object> m : sqlRunner.getRows(/* skip_tenant_check */
                     """
                     SELECT id, member_name, member_no, bank_code, bank_account,
@@ -2325,7 +2368,9 @@ public class CmsBillingService {
                         //  (고객이 계좌를 바꿨는데 ERP 반영이 늦는 경우가 많아, 막으면 청구가 누락된다.
                         //   출금은 납부자(cms_member)의 등록 계좌로 나간다.)
                         boolean accountDiff = member != null && StringUtils.hasText(erpAccnum)
-                                && !erpAccnum.equals(digits(str(member.get("bank_account"))));
+                                && !erpAccnum.equals(digits(str(member.get("bank_account"))))
+                                // ERP 가 계좌변경 전 구계좌를 들고 있는 건 불일치로 보지 않는다(ERP 미반영)
+                                && !isOldAccountOf(oldAccs, member.get("id"), erpAccnum);
 
                         if (existingMisKeys.contains(misKey + "|" + str(cltcd).toUpperCase()) || existingKeyOnly.contains(misKey)) {
                             rowStatus = "DUP";
