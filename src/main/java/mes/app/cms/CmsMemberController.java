@@ -196,13 +196,13 @@ public class CmsMemberController {
         return result;
     }
 
+    // ERP 동기화는 로그인 계정 소속이 아니라 현재 선택된 사업장(세션) 기준 — 관리자 사업장 전환 대응
     /** ERP 동기화 미리보기 (읽기 전용) */
     @GetMapping("/erp-sync-preview")
     public AjaxResult erpSyncPreview(Authentication auth) {
         AjaxResult result = new AjaxResult();
-        User user = (User) auth.getPrincipal();
         try {
-            result.data = cmsMemberService.previewSync(user.getSpjangcd());
+            result.data = cmsMemberService.previewSync(TenantContext.get());
         } catch (Exception e) {
             result.success = false;
             result.message = e.getMessage();
@@ -218,7 +218,7 @@ public class CmsMemberController {
         AjaxResult result = new AjaxResult();
         User user = (User) auth.getPrincipal();
         try {
-            result.data = cmsMemberService.applySync(user.getSpjangcd(), selectedCltcds, user.getUsername());
+            result.data = cmsMemberService.applySync(TenantContext.get(), selectedCltcds, user.getUsername());
         } catch (Exception e) {
             result.success = false;
             result.message = e.getMessage();
@@ -235,7 +235,7 @@ public class CmsMemberController {
         AjaxResult result = new AjaxResult();
         User user = (User) auth.getPrincipal();
         try {
-            result.data = cmsMemberService.applySyncSelective(user.getSpjangcd(), decisions, user.getUsername());
+            result.data = cmsMemberService.applySyncSelective(TenantContext.get(), decisions, user.getUsername());
         } catch (Exception e) {
             result.success = false;
             result.message = e.getMessage();
@@ -247,9 +247,8 @@ public class CmsMemberController {
     @GetMapping("/erp-sync-diagnose")
     public AjaxResult erpSyncDiagnose(Authentication auth) {
         AjaxResult result = new AjaxResult();
-        User user = (User) auth.getPrincipal();
         try {
-            result.data = cmsMemberService.diagnoseSync(user.getSpjangcd());
+            result.data = cmsMemberService.diagnoseSync(TenantContext.get());
         } catch (Exception e) {
             result.success = false;
             result.message = e.getMessage();

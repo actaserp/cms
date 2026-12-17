@@ -168,6 +168,15 @@ public class WorkPlaceService {
     // ── CMS 저장 (내부 공통) ──────────────────────────────
 
     private void saveCms(String spjangcd, String msSpjangcd, Map<String, Object> cms) {
+        // 화면에서 MS 사업장코드가 안 넘어오면 ERP 설정값 사용 (NULL로 덮어쓰면 ERP 동기화가 CMS 설정을 못 찾음)
+        if (str(msSpjangcd).isEmpty()) {
+            Map<String, Object> erpRow = sqlRunner.getRow(/* skip_tenant_check */
+                    "SELECT ms_spjangcd FROM tb_xa012_erp WHERE spjangcd = :spjangcd",
+                    new MapSqlParameterSource("spjangcd", spjangcd));
+            String erpMsSpjangcd = erpRow != null ? str(erpRow.get("ms_spjangcd")) : "";
+            msSpjangcd = erpMsSpjangcd.isEmpty() ? null : erpMsSpjangcd;
+        }
+
         MapSqlParameterSource p = new MapSqlParameterSource();
         p.addValue("spjangcd",          spjangcd);
         p.addValue("msSpjangcd",        msSpjangcd);
@@ -288,6 +297,12 @@ public class WorkPlaceService {
                     use_yn      = 'Y',
                     status      = 'ACTIVE'
                 """, p);
+
+        // CMS 설정의 MS 사업장코드도 ERP와 동일하게 맞춤 (CMS를 먼저 저장한 경우 비어 있음)
+        if (!str(erp.get("msSpjangcd")).isEmpty()) {
+            sqlRunner.execute(/* skip_tenant_check */
+                    "UPDATE tb_xa012_cms SET ms_spjangcd = :msSpjangcd WHERE spjangcd = :spjangcd", p);
+        }
     }
 
     // ── 분점 ──────────────────────────────────────────────
@@ -397,6 +412,7 @@ public class WorkPlaceService {
                 new MapSqlParameterSource());
     }
 
+    @Transactional
     public void saveErpByAdmin(Map<String, Object> req) {
         saveErp(str(req.get("spjangcd")), req);
     }
