@@ -2683,6 +2683,10 @@
             var sp = String(spflag == null ? '' : spflag).trim();
             var end = String(endflag == null ? '' : endflag).trim().toUpperCase();
             if (!sp && !end) {
+                // EB13 기록은 없지만 같은 번호로 최근 출금에 성공한 건 (거래처코드를 납부자번호로 쓰는 업체)
+                if (String(yn || '').toUpperCase() === 'Y') {
+                    return '<span class="result-badge" style="background:#d1ecf1;color:#0c5460;">출금이력</span>';
+                }
                 return '<span class="result-badge" style="background:#f5f6fa;color:#666;">EB13없음</span>';
             }
             if (sp === '3' || sp === '7') {

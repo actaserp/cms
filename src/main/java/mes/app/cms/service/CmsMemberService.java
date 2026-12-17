@@ -1369,6 +1369,23 @@ public class CmsMemberService {
         return "REPLACE(REPLACE(LTRIM(RTRIM(COALESCE(" + col + ",''))),'-',''),' ','')";
     }
 
+    /**
+     * EB13 에서 납부자번호를 못 찾은 행만, 최근 6개월 출금 성공(EB21) 이력으로 실제 번호를 찾는다.
+     *  해광(HAEKW)처럼 거래처코드(021574, N00498)를 그대로 납부자번호로 쓰는 업체는
+     *  EB13 조인의 '숫자 10~13자리' 조건에 걸려 빠지고, 규칙으로 새 번호가 만들어져 0017 이 난다.
+     *  코드와 계좌가 모두 같고 출금에 성공한 번호만 인정하므로 다른 업체의 EB13 매칭에는 영향이 없다.
+     *  (TB_CMSEB21.YYYYMM 은 'yyMM' 4자리)
+     */
+    private static String recentPayerApply(String codeCol, String accCol) {
+        return " OUTER APPLY (SELECT TOP 1 LTRIM(RTRIM(R.BANKCLTCD)) AS payer"
+                + " FROM TB_CMSEB21 R WITH(NOLOCK)"
+                + " WHERE EB.BANKCLTCD IS NULL AND R.custcd=C.custcd AND R.ENDFLAG='Y'"
+                + " AND R.YYYYMM >= CONVERT(varchar(4),DATEADD(month,-6,GETDATE()),12)"
+                + " AND LTRIM(RTRIM(R.BANKCLTCD))=LTRIM(RTRIM(" + codeCol + "))"
+                + " AND " + msDigits("R.CMSACCNUM") + "=" + msDigits(accCol)
+                + " ORDER BY R.YYYYMM DESC) PY";
+    }
+
     /** MS: 13자리 숫자인지 */
     private static String msIs13(String col) {
         String d = msDigits(col);
@@ -1463,7 +1480,8 @@ public class CmsMemberService {
                         // 여기서 실제 계약일을 넣으면 갱신 입력이 늦어질 때마다 CMS가 만료로
                         // 판정해 정상 청구를 막는다(한원빌딩 사례). 열어두고 고정한다.
                         + " '19000101' AS start_date, '99991231' AS end_date,"
-                        + " EB.BANKCLTCD AS member_no,"
+                        + " COALESCE(EB.BANKCLTCD, PY.payer) AS member_no,"
+                        + " CASE WHEN PY.payer IS NOT NULL THEN 1 ELSE 0 END AS recent_paid,"
                         + " EB.SPFLAG AS eb13_spflag, EB.ENDFLAG AS eb13_endflag,"
                         + " NULL AS e101_cmsflag, NULL AS cmsnumber,"
                         + " K.delmon1,K.delmon2,K.delmon3,K.delmon4,K.delmon5,K.delmon6,"
@@ -1491,6 +1509,7 @@ public class CmsMemberService {
                         + "         WHERE CUSTCD=C.custcd AND ACTCD IS NULL AND CLTCD=C.cltcd"
                         + "         AND PATINDEX('%[^0-9]%',LTRIM(RTRIM(BANKCLTCD)))=0"
                         + "         AND LEN(LTRIM(RTRIM(BANKCLTCD))) BETWEEN 10 AND 13)"
+                        + recentPayerApply("C.cltcd", "C.accnum")
                         + " WHERE C.custcd=? AND C.allchk=1"
                         + "   AND K.enddate IS NOT NULL"          // 유효 계약이 있는 거래처만
                         + "   AND NULLIF(LTRIM(RTRIM(C.accnum)),'') IS NOT NULL"
@@ -1539,7 +1558,8 @@ public class CmsMemberService {
                         + " COALESCE(NULLIF(LTRIM(RTRIM(E1.autoflag)),''),NULLIF(LTRIM(RTRIM(C.autoflag)),'')) AS auto_flag,"
                         // 계약기간 고정 — 사유는 A경로 주석 참조
                         + " '19000101' AS start_date, '99991231' AS end_date,"
-                        + " EB.BANKCLTCD AS member_no,"
+                        + " COALESCE(EB.BANKCLTCD, PY.payer) AS member_no,"
+                        + " CASE WHEN PY.payer IS NOT NULL THEN 1 ELSE 0 END AS recent_paid,"
                         + " EB.SPFLAG AS eb13_spflag, EB.ENDFLAG AS eb13_endflag,"
                         + " E1.cmsflag AS e101_cmsflag,"
                         + " LTRIM(RTRIM(COALESCE(E1.cmsnumber,''))) AS cmsnumber,"
@@ -1559,6 +1579,7 @@ public class CmsMemberService {
                         + "         WHERE CUSTCD=C.custcd AND ACTCD IS NOT NULL AND CLTCD=E6.actcd"
                         + "         AND PATINDEX('%[^0-9]%',LTRIM(RTRIM(BANKCLTCD)))=0"
                         + "         AND LEN(LTRIM(RTRIM(BANKCLTCD))) BETWEEN 10 AND 13)"
+                        + recentPayerApply("E6.actcd", "COALESCE(NULLIF(LTRIM(RTRIM(E1.accnum)),''),C.accnum)")
                         + " WHERE E1.custcd=? AND E1.cmsflag=1 AND ISNULL(E1.contg,'')<>'04'"
                         + "   AND E1.enddate >= " + today
                         + "   AND E1.stdate  <= " + today
@@ -1597,6 +1618,7 @@ public class CmsMemberService {
                         // 누락됐다(SQL 에서 NULL 비교는 UNKNOWN). A/B 와 같은 값으로 맞춘다.
                         + " '19000101' AS start_date, '99991231' AS end_date,"
                         + " EB.BANKCLTCD AS member_no,"
+                        + " 0 AS recent_paid,"
                         + " EB.SPFLAG AS eb13_spflag, EB.ENDFLAG AS eb13_endflag,"
                         + " NULL AS e101_cmsflag, NULL AS cmsnumber,"
                         + " NULL AS delmon1,NULL AS delmon2,NULL AS delmon3,NULL AS delmon4,"
@@ -1691,6 +1713,9 @@ public class CmsMemberService {
                     String eb13Spflag  = rs.getString("eb13_spflag");
                     String eb13Endflag = rs.getString("eb13_endflag");
                     String agreeYn = ("1".equals(eb13Spflag) && "Y".equals(eb13Endflag)) ? "Y" : "N";
+                    // EB13 기록을 못 찾아도 같은 번호·계좌로 최근 출금에 성공했으면 등록된 번호다.
+                    boolean recentPaid = rs.getInt("recent_paid") == 1;
+                    if (recentPaid) agreeYn = "Y";
 
                     // ★ 현장 단위 CMS(cmsflag=1)는 납부자번호 규칙이 다르다.
                     //   bnkcode(3) + E101.cmsnumber(5) + '01'  (PROC_CMS_R mode=01 B분기)
@@ -1709,6 +1734,7 @@ public class CmsMemberService {
                         log.warn("[ERP동기화] 납부자번호 중복(거래처 공유 EB13) key={} name={} payer={} → 신규 생성",
                                 actcd, rs.getString("member_name"), erpMemberNo);
                         erpMemberNo = null;
+                        if (recentPaid) { recentPaid = false; agreeYn = "N"; }  // 새 번호는 은행 미등록
                     }
 
                     // EB13(BANKCLTCD) 없는 신규 → 규칙으로 납부자번호 생성.
@@ -1767,6 +1793,7 @@ public class CmsMemberService {
                     row.put("xclient_account", rs.getString("xclient_account"));
                     row.put("erp_member_no", erpMemberNo);
                     row.put("agree_yn",      agreeYn);
+                    row.put("recent_paid",   recentPaid);
                     row.put("eb13_spflag",   eb13Spflag);
                     row.put("eb13_endflag",  eb13Endflag);
                     row.put("phone",         rs.getString("phone"));
