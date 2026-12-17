@@ -1369,6 +1369,11 @@ public class CmsMemberService {
         return "REPLACE(REPLACE(LTRIM(RTRIM(COALESCE(" + col + ",''))),'-',''),' ','')";
     }
 
+    /** 거래처 행과 현장 행이 같은 납부자인지 비교하는 키 (코드 + 소속 거래처 + 계좌) */
+    private static String sameEntityKey(Map<String, Object> r) {
+        return r.get("sync_key") + "|" + r.get("erp_cltcd") + "|" + r.get("bank_account");
+    }
+
     /**
      * EB13 에서 납부자번호를 못 찾은 행만, 최근 6개월 출금 성공(EB21) 이력으로 실제 번호를 찾는다.
      *  해광(HAEKW)처럼 거래처코드(021574, N00498)를 그대로 납부자번호로 쓰는 업체는
@@ -1640,7 +1645,11 @@ public class CmsMemberService {
                         + "   AND NOT EXISTS (SELECT 1 FROM TB_E601 E6b WITH(NOLOCK)"
                         + "       WHERE E6b.custcd=EB.CUSTCD AND E6b.cltcd=EB.CLTCD)"
                         + "   AND NOT EXISTS (SELECT 1 FROM TB_E601 E6c WITH(NOLOCK)"
-                        + "       WHERE E6c.custcd=EB.CUSTCD AND E6c.actcd=EB.CLTCD)";
+                        + "       WHERE E6c.custcd=EB.CUSTCD AND E6c.actcd=EB.CLTCD)"
+                        // ★ 실제 등록 번호가 있는 행을 먼저 처리한다(NULL 은 DESC 에서 맨 뒤).
+                        //   번호 없는 행이 먼저 오면 규칙으로 만든 번호가 뒤에 오는 거래처의 실제 번호를
+                        //   선점해, 정작 그 거래처에 새 번호가 붙는다. 화면 순서는 아래에서 다시 맞춘다.
+                        + " ORDER BY member_no DESC, src_path, cltcd";
 
         // ★ 한 거래처(cltcd)에 CMS 대상 현장(actcd)이 여럿이면 EB13 인증이 공유되어
         //   같은 BANKCLTCD가 여러 회원에게 붙는다. (예: 지원에셋플러스 00811 → 00756/00779,
@@ -1769,6 +1778,7 @@ public class CmsMemberService {
                     }
 
                     Map<String, Object> row = new java.util.LinkedHashMap<>();
+                    row.put("src_path",      srcPath);
                     row.put("sync_key",      actcd);     // 화면/선택 식별용 표시 키 (매칭은 erp_actcd/erp_cltcd로)
                     row.put("cltcd",         actcd);     // 하위호환(화면 표시용). 실제 cltcd는 erp_cltcd 참조
                     row.put("erp_actcd",     rowActcd);  // ②경로는 null
@@ -1811,6 +1821,24 @@ public class CmsMemberService {
                 }
             }
         }
+        // 거래처(allchk)와 현장(cmsflag)이 같은 코드·계좌로 둘 다 체크된 경우 현장 행이 기준이다.
+        //  현장 행에 등록 번호가 없으면 거래처 행의 실제 번호를 넘겨받는다.
+        Map<String, Map<String, Object>> clientRows = new java.util.HashMap<>();
+        for (Map<String, Object> r : result) {
+            if (!StringUtils.hasText(str(r.get("erp_actcd")))) clientRows.put(sameEntityKey(r), r);
+        }
+        for (Map<String, Object> r : result) {
+            if (!StringUtils.hasText(str(r.get("erp_actcd")))) continue;
+            Map<String, Object> client = clientRows.get(sameEntityKey(r));
+            if (client != null && "Y".equals(client.get("agree_yn")) && !"Y".equals(r.get("agree_yn"))) {
+                for (String k : new String[]{"erp_member_no", "agree_yn", "recent_paid", "eb13_spflag", "eb13_endflag"}) {
+                    r.put(k, client.get(k));
+                }
+            }
+        }
+        result.sort(java.util.Comparator
+                .comparingInt((Map<String, Object> r) -> (Integer) r.get("src_path"))
+                .thenComparing(r -> str(r.get("sync_key"))));
         return result;
     }
 
@@ -1893,8 +1921,17 @@ public class CmsMemberService {
             // ERP 행을 회원별로 짝지어 둔다.
             //  ★ ①경로는 actcd끼리, ②경로는 cltcd끼리만 비교한다. (indexMembers 주석 참고)
             Map<Long, Map<String, Object>> erpByMemberId = new java.util.HashMap<>();
-            for (Map<String, Object> erpRow : fetchErpSyncRows(conn, spjangcd, custcd, roundUnit, excludeSet)) {
+            List<Map<String, Object>> erpRows = fetchErpSyncRows(conn, spjangcd, custcd, roundUnit, excludeSet);
+            Set<String> siteKeys = erpRows.stream()
+                    .filter(r -> StringUtils.hasText(str(r.get("erp_actcd"))))
+                    .map(CmsMemberService::sameEntityKey).collect(java.util.stream.Collectors.toSet());
+            for (Map<String, Object> erpRow : erpRows) {
                 Map<String, Object> matched = matchMember(erpRow, byActcd, byCltcd);
+                // 같은 코드·계좌의 현장 행이 있으면 거래처 행은 신규로 또 보여주지 않는다.
+                if (matched == null && !StringUtils.hasText(str(erpRow.get("erp_actcd")))
+                        && siteKeys.contains(sameEntityKey(erpRow))) {
+                    continue;
+                }
                 if (matched == null) {
                     // [1] 신규: ERP 활성이지만 cms_member에 없는 계정
                     // ★ 해지 완료된 회원이 같은 코드로 있으면 '신규'가 아니라 '재등록' 대상이다.
